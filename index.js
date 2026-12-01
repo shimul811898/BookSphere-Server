@@ -6,13 +6,17 @@ import { MongoClient, ObjectId, ServerApiVersion } from "mongodb";
 dotenv.config();
 
 const app = express();
-const PORT = process.env.PORT;
-const uri = process.env.MONGODB_URL;
+const PORT = process.env.PORT || 5000;
+const uri =
+  process.env.MONGODB_URL ||
+  "mongodb+srv://BookSphere:qJPUVteeFiuh7zsa@cluster0.iti6uao.mongodb.net/?retryWrites=true&w=majority";
 
-app.use(cors({
-  origin: ["http://localhost:3000"],
-  credentials: true,
-}));
+app.use(
+  cors({
+    origin: true,
+    credentials: true,
+  })
+);
 app.use(express.json());
 
 const client = new MongoClient(uri, {
@@ -20,18 +24,40 @@ const client = new MongoClient(uri, {
     version: ServerApiVersion.v1,
     strict: true,
     deprecationErrors: true,
-  }
+  },
+  maxPoolSize: 10,
+  serverSelectionTimeoutMS: 5000,
 });
 
 let db;
+let connectPromise = null;
 
-async function run() {
-    await client.connect();
-    db = client.db("booksphere");
-    console.log("Connected to MongoDB successfully!");
-  
+async function connectDB() {
+  if (db) return db;
+  if (!connectPromise) {
+    connectPromise = client
+      .connect()
+      .then(() => {
+        db = client.db("booksphere");
+        console.log("Connected to MongoDB successfully!");
+        return db;
+      })
+      .catch((err) => {
+        connectPromise = null;
+        throw err;
+      });
+  }
+  return connectPromise;
 }
-run();
+
+app.use(async (req, res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (err) {
+    res.status(500).json({ message: "Database connection error", error: err.message });
+  }
+});
 
 app.get("/", (req, res) => {
   res.send("BookSphere Server is running");
@@ -627,19 +653,23 @@ app.delete("/admin/reviews/:id", async (req, res) => {
   }
 });
 
-const server = app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
-});
+if (!process.env.VERCEL) {
+  const server = app.listen(PORT, () => {
+    console.log(`Server is running on port ${PORT}`);
+  });
 
-server.on("error", (err) => {
-  if (err.code === "EADDRINUSE" || err.code === "EACCES") {
-    console.warn(`Port ${PORT} is occupied or reserved. Trying port 5001...`);
-    app.listen(5001, () => {
-      console.log(`Server is running on port 5001`);
-    });
-  } else {
-    console.error("Server error:", err);
-  }
-});
+  server.on("error", (err) => {
+    if (err.code === "EADDRINUSE" || err.code === "EACCES") {
+      console.warn(`Port ${PORT} is occupied or reserved. Trying port 5001...`);
+      app.listen(5001, () => {
+        console.log(`Server is running on port 5001`);
+      });
+    } else {
+      console.error("Server error:", err);
+    }
+  });
+}
+
+export default app;
 
 
