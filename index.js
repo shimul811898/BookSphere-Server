@@ -17,7 +17,7 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json());
+app.use(express.json({ limit: "10mb" }));
 
 const client = new MongoClient(uri, {
   serverApi: {
@@ -298,6 +298,37 @@ app.post("/borrows", async (req, res) => {
  
 });
 
+const LATE_FEE_PER_DAY = 20;
+
+const calculateLateFeeInfo = (returnDate, referenceDateStr) => {
+  const refDate = referenceDateStr || new Date().toISOString().split("T")[0];
+  if (!returnDate || typeof returnDate !== "string" || returnDate >= refDate) {
+    return { overdueDays: 0, lateFee: 0, lateFeePerDay: LATE_FEE_PER_DAY };
+  }
+  const dueMs = new Date(returnDate).getTime();
+  const refMs = new Date(refDate).getTime();
+  if (Number.isNaN(dueMs) || Number.isNaN(refMs) || refMs <= dueMs) {
+    return { overdueDays: 0, lateFee: 0, lateFeePerDay: LATE_FEE_PER_DAY };
+  }
+  const overdueDays = Math.max(1, Math.floor((refMs - dueMs) / (1000 * 60 * 60 * 24)));
+  return {
+    overdueDays,
+    lateFee: overdueDays * LATE_FEE_PER_DAY,
+    lateFeePerDay: LATE_FEE_PER_DAY,
+  };
+};
+
+const enrichBorrowFee = (record) => {
+  if (record.status === "Returned") {
+    const computed =
+      typeof record.lateFee === "number" && typeof record.overdueDays === "number"
+        ? { overdueDays: record.overdueDays, lateFee: record.lateFee, lateFeePerDay: LATE_FEE_PER_DAY }
+        : calculateLateFeeInfo(record.returnDate, record.returnedAt);
+    return { ...record, ...computed };
+  }
+  return { ...record, ...calculateLateFeeInfo(record.returnDate) };
+};
+
 app.patch("/borrows/:id/return", async (req, res) => {
   try {
     const { id } = req.params;
@@ -330,9 +361,17 @@ app.patch("/borrows/:id/return", async (req, res) => {
         ? parsedRating
         : null;
 
+    const returnedAt = new Date().toISOString().split("T")[0];
+    const { overdueDays, lateFee, lateFeePerDay } = calculateLateFeeInfo(
+      borrowRecord.returnDate,
+      returnedAt
+    );
+
     const borrowUpdate = {
       status: "Returned",
-      returnedAt: new Date().toISOString().split("T")[0],
+      returnedAt,
+      overdueDays,
+      lateFee,
     };
     if (validRating !== null) {
       borrowUpdate.userRating = validRating;
@@ -405,8 +444,14 @@ app.patch("/borrows/:id/return", async (req, res) => {
 
     res.json({
       success: true,
-      message: "Book returned successfully to the library!",
+      message:
+        lateFee > 0
+          ? `Book returned! Late fee: ৳${lateFee} (${overdueDays} day(s) overdue).`
+          : "Book returned successfully to the library!",
       bookRating: updatedBookRating,
+      overdueDays,
+      lateFee,
+      lateFeePerDay,
     });
   } catch (error) {
     res.status(500).json({ message: "Failed to return book", error: error.message });
@@ -425,7 +470,7 @@ app.get("/borrows", async (req, res) => {
       .find({ userEmail: email })
       .sort({ createdAt: -1 })
       .toArray();
-    res.json(records);
+    res.json(records.map(enrichBorrowFee));
  
 });
 
@@ -440,7 +485,7 @@ app.get("/api/borrows", async (req, res) => {
       .find({ userEmail: email })
       .sort({ createdAt: -1 })
       .toArray();
-    res.json(records);
+    res.json(records.map(enrichBorrowFee));
  
 });
 
@@ -455,7 +500,7 @@ app.post("/books", async (req, res) => {
     const newBook = {
       title,
       author,
-      category: category || "General",
+      category: typeof category === "string" && category.trim() ? category.trim() : "General",
       rating: Number(rating) || 4.5,
       image: image || "https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?auto=format&fit=crop&q=80&w=600",
       description: description || "",
@@ -490,7 +535,7 @@ app.get("/admin/borrows", async (req, res) => {
   try {
     const database = client.db("booksphere");
     const records = await database.collection("borrows").find().sort({ createdAt: -1 }).toArray();
-    res.json(records);
+    res.json(records.map(enrichBorrowFee));
   } catch (error) {
     res.status(500).json({ message: "Failed to fetch borrow history", error: error.message });
   }
@@ -504,6 +549,7 @@ app.get("/admin/collectors", async (req, res) => {
 
     const grouped = {};
     records.forEach((r) => {
+      const enriched = enrichBorrowFee(r);
       const key = r.userEmail || r.userName || String(r._id);
       if (!grouped[key]) {
         grouped[key] = {
@@ -513,11 +559,13 @@ app.get("/admin/collectors", async (req, res) => {
           memberId: r.memberId || "-",
           totalCollected: 0,
           activeCount: 0,
+          totalLateFee: 0,
           books: [],
         };
       }
       grouped[key].totalCollected += 1;
       if (r.status !== "Returned") grouped[key].activeCount += 1;
+      grouped[key].totalLateFee += enriched.lateFee;
       grouped[key].books.push({
         _id: r._id,
         bookTitle: r.bookTitle,
@@ -525,6 +573,8 @@ app.get("/admin/collectors", async (req, res) => {
         returnDate: r.returnDate,
         returnedAt: r.returnedAt,
         status: r.status || "Borrowed",
+        overdueDays: enriched.overdueDays,
+        lateFee: enriched.lateFee,
       });
     });
 
