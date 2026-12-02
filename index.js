@@ -496,6 +496,44 @@ app.get("/admin/borrows", async (req, res) => {
   }
 });
 
+// Get members who collected books (grouped by collector)
+app.get("/admin/collectors", async (req, res) => {
+  try {
+    const database = client.db("booksphere");
+    const records = await database.collection("borrows").find().sort({ createdAt: -1 }).toArray();
+
+    const grouped = {};
+    records.forEach((r) => {
+      const key = r.userEmail || r.userName || String(r._id);
+      if (!grouped[key]) {
+        grouped[key] = {
+          userName: r.userName || "Unknown",
+          userEmail: r.userEmail || "",
+          phone: r.phone || "-",
+          memberId: r.memberId || "-",
+          totalCollected: 0,
+          activeCount: 0,
+          books: [],
+        };
+      }
+      grouped[key].totalCollected += 1;
+      if (r.status !== "Returned") grouped[key].activeCount += 1;
+      grouped[key].books.push({
+        _id: r._id,
+        bookTitle: r.bookTitle,
+        borrowDate: r.borrowDate,
+        returnDate: r.returnDate,
+        returnedAt: r.returnedAt,
+        status: r.status || "Borrowed",
+      });
+    });
+
+    res.json(Object.values(grouped));
+  } catch (error) {
+    res.status(500).json({ message: "Failed to fetch book collectors", error: error.message });
+  }
+});
+
 app.get("/admin/members", async (req, res) => {
   try {
     const booksphereDb = client.db("booksphere");
