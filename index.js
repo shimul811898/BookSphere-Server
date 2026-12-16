@@ -386,14 +386,18 @@ app.patch("/borrows/:id/return", async (req, res) => {
 
     // Save reader review into reviews collection if review text provided
     if (review && typeof review === "string" && review.trim()) {
+      let resolvedName = borrowRecord.userName || "Library Member";
       let resolvedImage = userImage || "";
-      if (!resolvedImage && borrowRecord.userEmail) {
+      if (borrowRecord.userEmail) {
         const userDoc = await client.db().collection("user").findOne({ email: borrowRecord.userEmail });
-        if (userDoc?.image) resolvedImage = userDoc.image;
+        if (userDoc?.name) resolvedName = userDoc.name;
+        if (userDoc?.image !== undefined && userDoc?.image !== null) {
+          resolvedImage = userDoc.image;
+        }
       }
 
       await database.collection("reviews").insertOne({
-        userName: borrowRecord.userName || "Library Member",
+        userName: resolvedName,
         userEmail: borrowRecord.userEmail || "",
         userImage: resolvedImage,
         bookTitle: borrowRecord.bookTitle || "",
@@ -641,27 +645,78 @@ app.post("/admin/members", async (req, res) => {
   }
 });
 
-async function attachUserImages(reviews) {
-  const emails = Array.from(
-    new Set(reviews.filter((r) => !r.userImage && r.userEmail).map((r) => r.userEmail))
-  );
-  if (emails.length === 0) return reviews;
+async function attachLatestUserProfile(reviews) {
+  const rawEmails = Array.from(new Set(reviews.map((r) => r.userEmail).filter(Boolean)));
+  if (rawEmails.length === 0) return reviews;
 
+  const queryEmails = Array.from(
+    new Set([...rawEmails, ...rawEmails.map((e) => e.toLowerCase())])
+  );
   const users = await client
     .db()
     .collection("user")
-    .find({ email: { $in: emails } })
+    .find({ email: { $in: queryEmails } })
     .toArray();
-  const imageMap = {};
+
+  const userMap = {};
   users.forEach((u) => {
-    if (u.email && u.image) imageMap[u.email] = u.image;
+    if (u.email) userMap[u.email.toLowerCase()] = u;
   });
 
-  return reviews.map((r) => ({
-    ...r,
-    userImage: r.userImage || imageMap[r.userEmail] || "",
-  }));
+  return reviews.map((r) => {
+    const latestUser = r.userEmail ? userMap[r.userEmail.toLowerCase()] : null;
+    if (!latestUser) return r;
+    return {
+      ...r,
+      userName: latestUser.name || r.userName,
+      userImage:
+        latestUser.image !== undefined && latestUser.image !== null
+          ? latestUser.image
+          : r.userImage || "",
+    };
+  });
 }
+
+// Sync updated user profile (name/image) across reviews & borrows
+app.patch("/users/sync-profile", async (req, res) => {
+  try {
+    const { email, name, image } = req.body || {};
+    if (!email || typeof email !== "string") {
+      return res.status(400).json({ message: "Email is required" });
+    }
+
+    const cleanEmail = email.trim();
+    const emailCandidates = Array.from(new Set([cleanEmail, cleanEmail.toLowerCase()]));
+    const database = client.db("booksphere");
+
+    const reviewUpdate = {};
+    const borrowUpdate = {};
+    if (typeof name === "string" && name.trim()) {
+      reviewUpdate.userName = name.trim();
+      borrowUpdate.userName = name.trim();
+    }
+    if (typeof image === "string") {
+      reviewUpdate.userImage = image;
+    }
+
+    if (Object.keys(reviewUpdate).length > 0) {
+      await database.collection("reviews").updateMany(
+        { userEmail: { $in: emailCandidates } },
+        { $set: reviewUpdate }
+      );
+    }
+    if (Object.keys(borrowUpdate).length > 0) {
+      await database.collection("borrows").updateMany(
+        { userEmail: { $in: emailCandidates } },
+        { $set: borrowUpdate }
+      );
+    }
+
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to sync user profile", error: error.message });
+  }
+});
 
 // Get approved client reviews for home page
 app.get("/reviews", async (req, res) => {
@@ -673,7 +728,7 @@ app.get("/reviews", async (req, res) => {
       .sort({ createdAt: -1 })
       .limit(4)
       .toArray();
-    res.json(await attachUserImages(reviews));
+    res.json(await attachLatestUserProfile(reviews));
   } catch (error) {
     res.status(500).json({ message: "Failed to fetch reviews", error: error.message });
   }
@@ -688,7 +743,7 @@ app.get("/admin/reviews", async (req, res) => {
       .find()
       .sort({ createdAt: -1 })
       .toArray();
-    res.json(await attachUserImages(reviews));
+    res.json(await attachLatestUserProfile(reviews));
   } catch (error) {
     res.status(500).json({ message: "Failed to fetch admin reviews", error: error.message });
   }
